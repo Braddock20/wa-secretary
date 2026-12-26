@@ -152,7 +152,7 @@ Or open the site and choose *Continue with WhatsApp*.`
     const hash = crypto.createHash("sha256").update(code + (process.env.OTP_PEPPER || "gemi")).digest("hex");
     await db.query(
       `INSERT INTO wa_otps (wa_e164, code_hash, purpose, expires_at)
-       VALUES ($1, $2, 'login', now() + interval '5 minutes')`,
+       VALUES ($1, $2, 'login', now() + interval '60 minutes')`,
       [e164, hash]
     );
     // ensure user row
@@ -160,7 +160,7 @@ Or open the site and choose *Continue with WhatsApp*.`
       `INSERT INTO wa_users (wa_e164) VALUES ($1) ON CONFLICT (wa_e164) DO NOTHING`,
       [e164]
     );
-    await reply(jid, e164, `🔐 Your login code is *${code}*\nValid for 5 minutes.\nDo not share it.`);
+    await reply(jid, e164, `🔐 Your login code is *${code}*\nValid for 60 minutes.\nDo not share it.`);
     return;
   }
 

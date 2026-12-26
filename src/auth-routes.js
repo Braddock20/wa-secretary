@@ -121,12 +121,12 @@ document.getElementById('verify').onclick=async()=>{
       const hash = hashOtp(code, pepper());
       await db.query(
         `INSERT INTO wa_otps (wa_e164, code_hash, purpose, expires_at)
-         VALUES ($1, $2, 'login', now() + interval '5 minutes')`,
+         VALUES ($1, $2, 'login', now() + interval '60 minutes')`,
         [phone, hash]
       );
       await db.query(`INSERT INTO wa_users (wa_e164) VALUES ($1) ON CONFLICT (wa_e164) DO NOTHING`, [phone]);
 
-      const text = `🔐 Your Gemi login code is *${code}*\nValid for 5 minutes.\nDo not share it.`;
+      const text = `🔐 Your Gemi login code is *${code}*\nValid for 60 minutes.\nDo not share it.`;
       let delivery = "queued";
       try {
         if (getStatus() === "open") {
