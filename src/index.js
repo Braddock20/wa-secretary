@@ -4,7 +4,6 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
 } from "@whiskeysockets/baileys";
-import qrcode from "qrcode-terminal";
 import P from "pino";
 import { usePostgresAuthState } from "./auth-state.js";
 import * as db from "./db.js";
@@ -12,12 +11,12 @@ import { mountAuthRoutes } from "./auth-routes.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const INTERNAL_SECRET = process.env.INTERNAL_SECRET || "";
-const PAIRING_PHONE = process.env.PAIRING_PHONE || ""; // e.g. 2547xxxxxxxx without +
+const PAIRING_PHONE = (process.env.PAIRING_PHONE || "").replace(/\D/g, "");
 const logger = P({ level: process.env.LOG_LEVEL || "info" });
 
 let sock = null;
 let connecting = false;
-let lastQr = null;
+let lastPairingCode = null;
 let connectionStatus = "starting";
 
 function normalizeE164(jidsOrPhone) {
@@ -55,43 +54,52 @@ async function startSock() {
     });
 
     sock.ev.on("creds.update", saveCreds);
+    let pairingCodeRequested = false;
 
     sock.ev.on("connection.update", async (update) => {
       const { connection, lastDisconnect, qr } = update;
-      if (qr) {
-        lastQr = qr;
-        connectionStatus = "qr";
-        console.log("\n=== Scan this QR with WhatsApp → Linked devices ===\n");
-        qrcode.generate(qr, { small: true });
-        // Pairing code path
-        if (PAIRING_PHONE && !state.creds.registered) {
-          try {
-            const code = await sock.requestPairingCode(PAIRING_PHONE.replace(/\D/g, ""));
-            console.log("Pairing code:", code);
-            lastQr = `PAIRING:${code}`;
-          } catch (e) {
-            logger.error(e, "pairing code failed");
-          }
+      if (qr && !state.creds.registered) {
+        connectionStatus = "pairing";
+        if (!PAIRING_PHONE) {
+          logger.error("Set PAIRING_PHONE in Render to receive a WhatsApp pairing code.");
+          return;
+        }
+        if (pairingCodeRequested) return;
+        pairingCodeRequested = true;
+        try {
+          const code = await sock.requestPairingCode(PAIRING_PHONE);
+          lastPairingCode = code;
+          console.log("WhatsApp pairing code:", code);
+        } catch (e) {
+          pairingCodeRequested = false;
+          logger.error(e, "pairing code failed");
         }
       }
       if (connection === "open") {
         connectionStatus = "open";
-        lastQr = null;
+        lastPairingCode = null;
         console.log("WhatsApp connected as", sock.user?.id);
       }
       if (connection === "close") {
         connectionStatus = "close";
         const code = lastDisconnect?.error?.output?.statusCode;
-        const shouldReconnect = code !== DisconnectReason.loggedOut;
+        const loggedOut = code === DisconnectReason.loggedOut;
         logger.warn({ code }, "connection closed");
         connecting = false;
-        if (code === DisconnectReason.loggedOut) {
-          await db.clearAuth();
-          console.log("Logged out — auth cleared. Restart to pair again.");
-        }
-        if (shouldReconnect) {
+        if (loggedOut) {
+          try {
+            await db.clearAuth();
+          } catch (e) {
+            logger.error(e, "failed to clear logged-out WhatsApp auth");
+            connectionStatus = "error";
+            return;
+          }
+          lastPairingCode = null;
+          console.log("WhatsApp session logged out; starting a fresh pairing-code login.");
           setTimeout(() => startSock(), 3000);
+          return;
         }
+        setTimeout(() => startSock(), 3000);
       }
     });
 
@@ -237,7 +245,7 @@ app.get("/", (_req, res) => {
     service: "wa-secretary",
     status: connectionStatus,
     user: sock?.user?.id || null,
-    hasQr: Boolean(lastQr),
+    hasPairingCode: Boolean(lastPairingCode),
   });
 });
 
@@ -246,7 +254,11 @@ app.get("/health", (_req, res) => {
 });
 
 app.get("/qr", requireSecret, (_req, res) => {
-  res.json({ status: connectionStatus, qr: lastQr });
+  res.json({
+    status: connectionStatus,
+    qr: null,
+    pairingCode: lastPairingCode,
+  });
 });
 
 app.post("/send", requireSecret, async (req, res) => {
