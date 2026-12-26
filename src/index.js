@@ -1,5 +1,6 @@
 import express from "express";
 import makeWASocket, {
+  Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
@@ -48,7 +49,7 @@ async function startSock() {
       },
       logger,
       printQRInTerminal: false,
-      browser: ["Gemi Secretary", "Chrome", "120.0.0"],
+      browser: Browsers.ubuntu("Chrome"),
       syncFullHistory: false,
       markOnlineOnConnect: false,
     });
