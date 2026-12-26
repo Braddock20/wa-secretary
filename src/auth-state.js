@@ -66,6 +66,7 @@ export async function usePostgresAuthState() {
   };
 
   const saveCreds = async () => {
+    if (state.creds.me && !state.creds.registered) return;
     await db.saveAuthKey("creds", freeze(state.creds));
   };
 
