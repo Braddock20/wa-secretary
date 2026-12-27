@@ -25,6 +25,8 @@ let sock = null;
 let connectionStatus = "starting";
 let lastPairingCode = null;
 let pairingRequested = false;
+let pairingBackoffMs = 0;
+let lastPairingAttempt = 0;
 
 function normalizeE164(jidsOrPhone) {
   if (!jidsOrPhone) return null;
@@ -35,6 +37,21 @@ function normalizeE164(jidsOrPhone) {
 }
 function toJid(e164) {
   return `${String(e164).replace(/\D/g, "")}@s.whatsapp.net`;
+}
+
+async function requestCodeWithBackoff(sockInstance) {
+  const now = Date.now();
+  if (pairingBackoffMs > 0 && now - lastPairingAttempt < pairingBackoffMs) {
+    const wait = Math.ceil((pairingBackoffMs - (now - lastPairingAttempt)) / 1000);
+    console.log(`Pairing rate-limited — waiting ${wait}s before next try`);
+    return null;
+  }
+  lastPairingAttempt = now;
+  // WhatsApp needs a short settle after the QR event
+  await new Promise((r) => setTimeout(r, 3000));
+  const code = await sockInstance.requestPairingCode(PAIRING_PHONE);
+  pairingBackoffMs = 0; // success resets backoff
+  return code;
 }
 
 async function startSock() {
@@ -66,18 +83,40 @@ async function startSock() {
       pairingRequested = true;
       connectionStatus = "pairing";
       try {
-        await new Promise((r) => setTimeout(r, 1500));
-        const code = await sock.requestPairingCode(PAIRING_PHONE);
-        lastPairingCode = code;
-        console.log("\n========================================");
-        console.log(" PAIRING CODE:", code);
-        console.log(" Phone:", PAIRING_PHONE);
-        console.log(" WhatsApp → Linked devices → Link with phone number");
-        console.log("========================================\n");
+        const code = await requestCodeWithBackoff(sock);
+        if (code) {
+          lastPairingCode = code;
+          console.log("\n========================================");
+          console.log(" PAIRING CODE:", code);
+          console.log(" Phone:", PAIRING_PHONE);
+          console.log(" WhatsApp → Linked devices → Link with phone number");
+          console.log(" Code is valid for a few minutes — enter it now");
+          console.log("========================================\n");
+        } else {
+          pairingRequested = false;
+        }
       } catch (e) {
-        pairingRequested = false;
+        const msg = String(e?.message || e);
         logger.error(e, "requestPairingCode failed");
-        console.error("Pairing code error:", e?.message || e);
+        console.error("Pairing code error:", msg);
+        pairingRequested = false;
+        if (msg.includes("rate-overlimit") || msg.includes("429")) {
+          // WhatsApp rate limit: wait 3–5 minutes before next attempt
+          pairingBackoffMs = 180000 + Math.floor(Math.random() * 120000);
+          console.log(
+            `Rate limited by WhatsApp. Will retry pairing in ~${Math.round(pairingBackoffMs / 1000)}s`
+          );
+          console.log(
+            "IMPORTANT: If you have TWO Render services for this bot, suspend one — they both hit the same phone and trigger rate limits."
+          );
+          setTimeout(() => {
+            pairingRequested = false;
+            // force a soft reconnect to get a fresh qr event
+            try {
+              sock?.end?.(undefined);
+            } catch {}
+          }, pairingBackoffMs);
+        }
       }
     } else if (qr && !PAIRING_PHONE) {
       connectionStatus = "qr";
@@ -88,6 +127,7 @@ async function startSock() {
       connectionStatus = "open";
       lastPairingCode = null;
       pairingRequested = false;
+      pairingBackoffMs = 0;
       console.log("CONNECTED as", sock.user?.id);
     }
 
@@ -99,7 +139,7 @@ async function startSock() {
       if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
         console.log("515 restartRequired — reconnecting…");
         pairingRequested = false;
-        setTimeout(() => startSock(), 1000);
+        setTimeout(() => startSock(), 1500);
         return;
       }
       if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
@@ -109,11 +149,13 @@ async function startSock() {
           await db.clearAuth();
         } catch {}
         pairingRequested = false;
-        setTimeout(() => startSock(), 3000);
+        setTimeout(() => startSock(), 5000);
         return;
       }
+      // Don't hammer reconnects during rate limit backoff
+      const delay = pairingBackoffMs > 0 ? Math.min(pairingBackoffMs, 60000) : 5000;
       pairingRequested = false;
-      setTimeout(() => startSock(), statusCode === DisconnectReason.connectionClosed ? 3000 : 5000);
+      setTimeout(() => startSock(), delay);
     }
   });
 
@@ -144,26 +186,43 @@ async function handleIncoming(msg) {
   const lower = (text || "").trim().toLowerCase();
 
   if (!lower || lower === "hi" || lower === "hello" || lower === "start" || lower === "help") {
-    await reply(jid, e164, `👋 *Gemi Secretary*\n\n• *login* — web login code\n• *whoami* — your profile\n• *help*`);
+    await reply(
+      jid,
+      e164,
+      `👋 *Gemi Secretary*\n\n• *login* — web login code\n• *whoami* — your profile\n• *help*`
+    );
     return;
   }
   if (lower === "login" || lower === "code" || lower === "otp") {
     const code = String(Math.floor(100000 + Math.random() * 900000));
     const crypto = await import("crypto");
-    const hash = crypto.createHash("sha256").update(code + (process.env.OTP_PEPPER || "gemi")).digest("hex");
+    const hash = crypto
+      .createHash("sha256")
+      .update(code + (process.env.OTP_PEPPER || "gemi"))
+      .digest("hex");
     await db.query(
       `INSERT INTO wa_otps (wa_e164, code_hash, purpose, expires_at) VALUES ($1,$2,'login', now() + interval '60 minutes')`,
       [e164, hash]
     );
-    await db.query(`INSERT INTO wa_users (wa_e164) VALUES ($1) ON CONFLICT (wa_e164) DO NOTHING`, [e164]);
+    await db.query(
+      `INSERT INTO wa_users (wa_e164) VALUES ($1) ON CONFLICT (wa_e164) DO NOTHING`,
+      [e164]
+    );
     await reply(jid, e164, `🔐 Login code: *${code}*\nValid 60 minutes.`);
     return;
   }
   if (lower === "whoami") {
-    const { rows } = await db.query(`SELECT wa_e164, email, name FROM wa_users WHERE wa_e164=$1`, [e164]);
+    const { rows } = await db.query(
+      `SELECT wa_e164, email, name FROM wa_users WHERE wa_e164=$1`,
+      [e164]
+    );
     if (!rows[0]) return reply(jid, e164, "No profile yet. Send *login*.");
     const u = rows[0];
-    await reply(jid, e164, `WhatsApp: ${u.wa_e164}\nEmail: ${u.email || "—"}\nName: ${u.name || "—"}`);
+    await reply(
+      jid,
+      e164,
+      `WhatsApp: ${u.wa_e164}\nEmail: ${u.email || "—"}\nName: ${u.name || "—"}`
+    );
     return;
   }
   await reply(jid, e164, `Try *login*, *whoami*, or *help*.`);
@@ -217,6 +276,7 @@ app.get("/", (_req, res) => {
     user: sock?.user?.id || null,
     pairingCode: lastPairingCode,
     baileys: "7.x",
+    backoffSec: pairingBackoffMs ? Math.round(pairingBackoffMs / 1000) : 0,
   });
 });
 app.get("/health", (_req, res) => res.json({ ok: true, status: connectionStatus }));
