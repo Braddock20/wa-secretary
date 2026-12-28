@@ -126,9 +126,7 @@ document.getElementById('verify').onclick=async()=>{
       );
       await db.query(`INSERT INTO wa_users (wa_e164) VALUES ($1) ON CONFLICT (wa_e164) DO NOTHING`, [phone]);
 
-      const tmpl = (await getOtpTemplate?.()) || "🔐 Your Gemi login code is *{{code}}*
-Valid for 60 minutes.
-Do not share it.";
+      const tmpl = (await getOtpTemplate?.()) || "🔐 Your Gemi login code is *{{code}}*\nValid for 60 minutes.\nDo not share it.";
       const text = String(tmpl).replaceAll("{{code}}", code);
       let delivery = "queued";
       try {
