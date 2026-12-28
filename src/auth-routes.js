@@ -180,6 +180,10 @@ document.getElementById('verify').onclick=async()=>{
         users = ins.rows;
       }
       const user = users[0];
+      const disabled = await db.query(`SELECT disabled_at FROM wa_users WHERE id = $1`, [user.id]);
+      if (disabled.rows[0]?.disabled_at) {
+        return res.status(403).json({ error: "disabled", message: "This account is disabled." });
+      }
       const token = signSession(
         { uid: user.id, wa: user.wa_e164, email: user.email, name: user.name, iat: Math.floor(Date.now() / 1000) },
         sessionSecret()

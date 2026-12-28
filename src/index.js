@@ -13,6 +13,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import * as db from "./db.js";
 import { mountAuthRoutes } from "./auth-routes.js";
+import { mountAdminRoutes } from "./admin-routes.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const AUTH_DIR = process.env.AUTH_DIR || path.join(__dirname, "..", "auth_session");
@@ -260,6 +261,7 @@ async function pollOutbox() {
 
 const app = express();
 app.use(express.json({ limit: "32kb" }));
+app.use(express.urlencoded({ extended: false }));
 
 function requireSecret(req, res, next) {
   if (!INTERNAL_SECRET) return res.status(500).json({ error: "INTERNAL_SECRET not set" });
@@ -305,6 +307,10 @@ app.post("/enqueue", requireSecret, async (req, res) => {
 });
 
 mountAuthRoutes(app, { sendText, getStatus: () => connectionStatus });
+mountAdminRoutes(app, {
+  getStatus: () => connectionStatus,
+  getUser: () => sock?.user?.id || null,
+});
 
 app.listen(PORT, () => {
   console.log("HTTP on", PORT);

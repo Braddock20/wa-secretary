@@ -34,3 +34,10 @@ Always-on Node process that links your WhatsApp number via **pairing code** (no 
 - `GET /login` HTML UI
 
 OTP codes are valid **60 minutes**.
+
+## Admin dashboard
+
+- URL: `/admin` (e.g. https://wa-secretary-dh7a.onrender.com/admin)
+- Login secret: `ADMIN_SECRET` env, or falls back to `INTERNAL_SECRET`
+- Pages: dashboard, users (enable/disable, promote admin), messages, OTP log
+- One account per phone number: unique `wa_e164` in `wa_users`
