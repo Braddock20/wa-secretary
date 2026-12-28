@@ -101,7 +101,7 @@ async function startSock() {
   sock.ev.on("connection.update", async (update) => {
     const { connection, lastDisconnect, qr } = update;
 
-    if (qr && pairingPhone && !state.creds.registered && !pairingRequested) {
+    if (qr && pairingPhone && !state.creds.registered && !state.creds.me?.id && !pairingRequested) {
       pairingRequested = true;
       connectionStatus = "pairing";
       try {
@@ -141,7 +141,11 @@ async function startSock() {
       lastPairingCode = null;
       pairingRequested = false;
       pairingBackoffMs = 0;
+      if (state.creds && !state.creds.registered) {
+        state.creds.registered = true;
+      }
       console.log("CONNECTED as", sock.user?.id);
+      try { await saveCreds(); } catch (e) { console.error("saveCreds on open", e?.message); }
     }
 
     if (connection === "close") {

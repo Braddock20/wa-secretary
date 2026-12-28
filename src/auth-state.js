@@ -22,6 +22,14 @@ export async function usePostgresAuthState() {
 
   const creds = map.creds ? deserialize(map.creds) : initAuthCreds();
 
+  // Half-linked state: WhatsApp shows device, but Baileys left registered=false
+  // after a 515 restart mid-pair. If me is set, treat as registered so we
+  // reconnect instead of requesting another pairing code.
+  if (creds?.me?.id && !creds.registered) {
+    console.log("Healing creds: me is set but registered=false → forcing registered=true");
+    creds.registered = true;
+  }
+
   const keys = {
     get: async (type, ids) => {
       const out = {};
