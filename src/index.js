@@ -10,6 +10,7 @@ import P from "pino";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
+import crypto from "crypto";
 import * as db from "./db.js";
 import { usePostgresAuthState, migrateMultiFileToPostgres } from "./auth-state.js";
 import { mountAuthRoutes } from "./auth-routes.js";
@@ -19,7 +20,6 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const AUTH_DIR = process.env.AUTH_DIR || path.join(__dirname, "..", "auth_session");
 const PORT = Number(process.env.PORT || 3000);
 const INTERNAL_SECRET = process.env.INTERNAL_SECRET || "";
-const PAIRING_PHONE = (process.env.PAIRING_PHONE || "").replace(/\D/g, "");
 const logger = P({ level: process.env.LOG_LEVEL || "info" });
 
 let sock = null;
@@ -28,6 +28,16 @@ let lastPairingCode = null;
 let pairingRequested = false;
 let pairingBackoffMs = 0;
 let lastPairingAttempt = 0;
+let pairingPhone = (process.env.PAIRING_PHONE || "").replace(/\D/g, "");
+let restarting = false;
+
+async function refreshPairingPhone() {
+  try {
+    const fromDb = await db.getSetting("pairing_phone", null);
+    if (fromDb) pairingPhone = String(fromDb).replace(/\D/g, "");
+  } catch {}
+  return pairingPhone;
+}
 
 function normalizeE164(jidsOrPhone) {
   if (!jidsOrPhone) return null;
@@ -40,23 +50,22 @@ function toJid(e164) {
   return `${String(e164).replace(/\D/g, "")}@s.whatsapp.net`;
 }
 
-async function requestCodeWithBackoff(sockInstance) {
+async function requestCodeWithBackoff(sockInstance, phone) {
   const now = Date.now();
   if (pairingBackoffMs > 0 && now - lastPairingAttempt < pairingBackoffMs) {
     const wait = Math.ceil((pairingBackoffMs - (now - lastPairingAttempt)) / 1000);
-    console.log(`Pairing rate-limited — waiting ${wait}s before next try`);
+    console.log(`Pairing rate-limited — waiting ${wait}s`);
     return null;
   }
   lastPairingAttempt = now;
-  // WhatsApp needs a short settle after the QR event
-  await new Promise((r) => setTimeout(r, 3000));
-  const code = await sockInstance.requestPairingCode(PAIRING_PHONE);
-  pairingBackoffMs = 0; // success resets backoff
+  await new Promise((r) => setTimeout(r, 2500));
+  const code = await sockInstance.requestPairingCode(phone);
+  pairingBackoffMs = 0;
   return code;
 }
 
 async function startSock() {
-  // One-time: if local multi-file session exists (Render disk), import into Neon
+  if (restarting) return;
   try {
     if (fs.existsSync(AUTH_DIR)) {
       const { imported } = await migrateMultiFileToPostgres(AUTH_DIR);
@@ -66,9 +75,9 @@ async function startSock() {
     console.error("auth migrate error", e?.message || e);
   }
 
+  await refreshPairingPhone();
   const { state, saveCreds } = await usePostgresAuthState();
-  const registered = !!state.creds?.registered;
-  console.log("Auth from Neon — registered?", registered, "me:", state.creds?.me?.id || null);
+  console.log("Auth from Neon — registered?", !!state.creds?.registered, "me:", state.creds?.me?.id || null);
 
   const { version, isLatest } = await fetchLatestBaileysVersion();
   console.log("WA version", version.join("."), "latest?", isLatest);
@@ -92,18 +101,16 @@ async function startSock() {
   sock.ev.on("connection.update", async (update) => {
     const { connection, lastDisconnect, qr } = update;
 
-    if (qr && PAIRING_PHONE && !state.creds.registered && !pairingRequested) {
+    if (qr && pairingPhone && !state.creds.registered && !pairingRequested) {
       pairingRequested = true;
       connectionStatus = "pairing";
       try {
-        const code = await requestCodeWithBackoff(sock);
+        const code = await requestCodeWithBackoff(sock, pairingPhone);
         if (code) {
           lastPairingCode = code;
           console.log("\n========================================");
           console.log(" PAIRING CODE:", code);
-          console.log(" Phone:", PAIRING_PHONE);
-          console.log(" WhatsApp → Linked devices → Link with phone number");
-          console.log(" Code is valid for a few minutes — enter it now");
+          console.log(" Phone:", pairingPhone);
           console.log("========================================\n");
         } else {
           pairingRequested = false;
@@ -114,26 +121,19 @@ async function startSock() {
         console.error("Pairing code error:", msg);
         pairingRequested = false;
         if (msg.includes("rate-overlimit") || msg.includes("429")) {
-          // WhatsApp rate limit: wait 3–5 minutes before next attempt
           pairingBackoffMs = 180000 + Math.floor(Math.random() * 120000);
-          console.log(
-            `Rate limited by WhatsApp. Will retry pairing in ~${Math.round(pairingBackoffMs / 1000)}s`
-          );
-          console.log(
-            "IMPORTANT: If you have TWO Render services for this bot, suspend one — they both hit the same phone and trigger rate limits."
-          );
+          console.log(`Rate limited. Retry in ~${Math.round(pairingBackoffMs / 1000)}s`);
           setTimeout(() => {
             pairingRequested = false;
-            // force a soft reconnect to get a fresh qr event
             try {
               sock?.end?.(undefined);
             } catch {}
           }, pairingBackoffMs);
         }
       }
-    } else if (qr && !PAIRING_PHONE) {
+    } else if (qr && !pairingPhone) {
       connectionStatus = "qr";
-      console.log("QR available (set PAIRING_PHONE env for pairing code)");
+      console.log("QR available — set pairing phone in admin");
     }
 
     if (connection === "open") {
@@ -150,7 +150,6 @@ async function startSock() {
       console.log("connection closed, code=", statusCode);
 
       if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
-        console.log("515 restartRequired — reconnecting…");
         pairingRequested = false;
         setTimeout(() => startSock(), 1500);
         return;
@@ -165,7 +164,6 @@ async function startSock() {
         setTimeout(() => startSock(), 5000);
         return;
       }
-      // Don't hammer reconnects during rate limit backoff
       const delay = pairingBackoffMs > 0 ? Math.min(pairingBackoffMs, 60000) : 5000;
       pairingRequested = false;
       setTimeout(() => startSock(), delay);
@@ -199,16 +197,16 @@ async function handleIncoming(msg) {
   const lower = (text || "").trim().toLowerCase();
 
   if (!lower || lower === "hi" || lower === "hello" || lower === "start" || lower === "help") {
-    await reply(
-      jid,
-      e164,
-      `👋 *Gemi Secretary*\n\n• *login* — web login code\n• *whoami* — your profile\n• *help*`
-    );
+    const welcome =
+      (await db.getSetting(
+        "welcome_message",
+        "👋 *Gemi Secretary*\n\n• *login* — web login code\n• *whoami* — your profile\n• *help*"
+      )) || "Send *login* for a code.";
+    await reply(jid, e164, welcome);
     return;
   }
   if (lower === "login" || lower === "code" || lower === "otp") {
     const code = String(Math.floor(100000 + Math.random() * 900000));
-    const crypto = await import("crypto");
     const hash = crypto
       .createHash("sha256")
       .update(code + (process.env.OTP_PEPPER || "gemi"))
@@ -217,25 +215,20 @@ async function handleIncoming(msg) {
       `INSERT INTO wa_otps (wa_e164, code_hash, purpose, expires_at) VALUES ($1,$2,'login', now() + interval '60 minutes')`,
       [e164, hash]
     );
-    await db.query(
-      `INSERT INTO wa_users (wa_e164) VALUES ($1) ON CONFLICT (wa_e164) DO NOTHING`,
-      [e164]
-    );
-    await reply(jid, e164, `🔐 Login code: *${code}*\nValid 60 minutes.`);
+    await db.query(`INSERT INTO wa_users (wa_e164) VALUES ($1) ON CONFLICT (wa_e164) DO NOTHING`, [e164]);
+    const tmpl =
+      (await db.getSetting(
+        "otp_message",
+        "🔐 Your Gemi login code is *{{code}}*\nValid for 60 minutes.\nDo not share it."
+      )) || "Code: {{code}}";
+    await reply(jid, e164, String(tmpl).replaceAll("{{code}}", code));
     return;
   }
   if (lower === "whoami") {
-    const { rows } = await db.query(
-      `SELECT wa_e164, email, name FROM wa_users WHERE wa_e164=$1`,
-      [e164]
-    );
+    const { rows } = await db.query(`SELECT wa_e164, email, name FROM wa_users WHERE wa_e164=$1`, [e164]);
     if (!rows[0]) return reply(jid, e164, "No profile yet. Send *login*.");
     const u = rows[0];
-    await reply(
-      jid,
-      e164,
-      `WhatsApp: ${u.wa_e164}\nEmail: ${u.email || "—"}\nName: ${u.name || "—"}`
-    );
+    await reply(jid, e164, `WhatsApp: ${u.wa_e164}\nEmail: ${u.email || "—"}\nName: ${u.name || "—"}`);
     return;
   }
   await reply(jid, e164, `Try *login*, *whoami*, or *help*.`);
@@ -269,6 +262,42 @@ async function pollOutbox() {
   } catch (e) {
     logger.error(e, "pollOutbox");
   }
+}
+
+async function forceReconnect() {
+  try {
+    sock?.end?.(undefined);
+  } catch {}
+  pairingRequested = false;
+  setTimeout(() => startSock(), 800);
+}
+
+async function requestPairingFromAdmin() {
+  await refreshPairingPhone();
+  if (!pairingPhone) throw new Error("Set pairing phone first");
+  if (!sock) throw new Error("Socket not ready — try Reconnect first");
+  pairingRequested = false;
+  pairingBackoffMs = 0;
+  const code = await requestCodeWithBackoff(sock, pairingPhone);
+  if (code) {
+    lastPairingCode = code;
+    connectionStatus = "pairing";
+  }
+  return code;
+}
+
+async function logoutSession() {
+  try {
+    await sock?.logout?.();
+  } catch {}
+  try {
+    fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+  } catch {}
+  await db.clearAuth();
+  lastPairingCode = null;
+  pairingRequested = false;
+  connectionStatus = "logged_out";
+  setTimeout(() => startSock(), 1500);
 }
 
 const app = express();
@@ -318,10 +347,27 @@ app.post("/enqueue", requireSecret, async (req, res) => {
   }
 });
 
-mountAuthRoutes(app, { sendText, getStatus: () => connectionStatus });
+mountAuthRoutes(app, {
+  sendText,
+  getStatus: () => connectionStatus,
+  getOtpTemplate: async () =>
+    (await db.getSetting(
+      "otp_message",
+      "🔐 Your Gemi login code is *{{code}}*\nValid for 60 minutes.\nDo not share it."
+    )) || "Code: {{code}}",
+});
+
 mountAdminRoutes(app, {
   getStatus: () => connectionStatus,
   getUser: () => sock?.user?.id || null,
+  getPairingCode: () => lastPairingCode,
+  isRegistered: () => !!(sock?.authState?.creds?.registered || sock?.user),
+  setPairingPhone: (p) => {
+    pairingPhone = String(p || "").replace(/\D/g, "");
+  },
+  requestPairing: requestPairingFromAdmin,
+  reconnect: forceReconnect,
+  logoutSession,
 });
 
 app.listen(PORT, () => {

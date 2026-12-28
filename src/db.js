@@ -68,3 +68,24 @@ export async function enqueueOutbox(waE164, body) {
   );
   return rows[0].id;
 }
+
+export async function getSetting(key, fallback = null) {
+  const { rows } = await query(`SELECT value FROM wa_settings WHERE key = $1`, [key]);
+  if (!rows[0]) return fallback;
+  return rows[0].value;
+}
+
+export async function setSetting(key, value) {
+  await query(
+    `INSERT INTO wa_settings (key, value, updated_at) VALUES ($1, $2::jsonb, now())
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+    [key, JSON.stringify(value)]
+  );
+}
+
+export async function getSettings(keys) {
+  const { rows } = await query(`SELECT key, value FROM wa_settings WHERE key = ANY($1)`, [keys]);
+  const out = {};
+  for (const r of rows) out[r.key] = r.value;
+  return out;
+}

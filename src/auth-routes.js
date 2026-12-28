@@ -50,7 +50,7 @@ function parseCookies(header = "") {
   return out;
 }
 
-export function mountAuthRoutes(app, { sendText, getStatus }) {
+export function mountAuthRoutes(app, { sendText, getStatus, getOtpTemplate }) {
   const pepper = () => process.env.OTP_PEPPER || "";
   const sessionSecret = () => process.env.SESSION_SECRET || process.env.INTERNAL_SECRET || "change-me";
 
@@ -126,7 +126,10 @@ document.getElementById('verify').onclick=async()=>{
       );
       await db.query(`INSERT INTO wa_users (wa_e164) VALUES ($1) ON CONFLICT (wa_e164) DO NOTHING`, [phone]);
 
-      const text = `🔐 Your Gemi login code is *${code}*\nValid for 60 minutes.\nDo not share it.`;
+      const tmpl = (await getOtpTemplate?.()) || "🔐 Your Gemi login code is *{{code}}*
+Valid for 60 minutes.
+Do not share it.";
+      const text = String(tmpl).replaceAll("{{code}}", code);
       let delivery = "queued";
       try {
         if (getStatus() === "open") {
