@@ -4,7 +4,6 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
   Browsers,
-  useMultiFileAuthState,
 } from "@whiskeysockets/baileys";
 import { Boom } from "@hapi/boom";
 import P from "pino";
@@ -12,6 +11,7 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import * as db from "./db.js";
+import { usePostgresAuthState, migrateMultiFileToPostgres } from "./auth-state.js";
 import { mountAuthRoutes } from "./auth-routes.js";
 import { mountAdminRoutes } from "./admin-routes.js";
 
@@ -56,8 +56,20 @@ async function requestCodeWithBackoff(sockInstance) {
 }
 
 async function startSock() {
-  fs.mkdirSync(AUTH_DIR, { recursive: true });
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  // One-time: if local multi-file session exists (Render disk), import into Neon
+  try {
+    if (fs.existsSync(AUTH_DIR)) {
+      const { imported } = await migrateMultiFileToPostgres(AUTH_DIR);
+      if (imported) console.log("Migrated", imported, "auth keys from disk → Neon");
+    }
+  } catch (e) {
+    console.error("auth migrate error", e?.message || e);
+  }
+
+  const { state, saveCreds } = await usePostgresAuthState();
+  const registered = !!state.creds?.registered;
+  console.log("Auth from Neon — registered?", registered, "me:", state.creds?.me?.id || null);
+
   const { version, isLatest } = await fetchLatestBaileysVersion();
   console.log("WA version", version.join("."), "latest?", isLatest);
 

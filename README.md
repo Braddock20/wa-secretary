@@ -41,3 +41,9 @@ OTP codes are valid **60 minutes**.
 - Login secret: `ADMIN_SECRET` env, or falls back to `INTERNAL_SECRET`
 - Pages: dashboard, users (enable/disable, promote admin), messages, OTP log
 - One account per phone number: unique `wa_e164` in `wa_users`
+
+## Session persistence (Neon)
+
+WhatsApp login state is stored in Postgres table `wa_baileys_auth`, not on Render disk.
+Redeploys, sleeps, and moving the service keep the link as long as `DATABASE_URL` is the same.
+Pairing is only needed again if you clear that table or unlink the device in WhatsApp.
