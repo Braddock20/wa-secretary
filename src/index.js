@@ -368,6 +368,7 @@ mountAdminRoutes(app, {
   requestPairing: requestPairingFromAdmin,
   reconnect: forceReconnect,
   logoutSession,
+  sendText,
 });
 
 app.listen(PORT, () => {
